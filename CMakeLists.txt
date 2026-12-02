@@ -52,6 +52,11 @@ target_link_libraries(asyncnet_core PUBLIC asyncnet_warnings asyncnet_sanitizers
 add_executable(asyncnet_server src/main.cpp)
 target_link_libraries(asyncnet_server PRIVATE asyncnet_core)
 
+# Demo client for the M2 protocol (header-only protocol.hpp; linking the
+# core library just brings its include path, warnings, and sanitizer flags).
+add_executable(asyncnet_client tools/demo_client.cpp)
+target_link_libraries(asyncnet_client PRIVATE asyncnet_core)
+
 if(ASYNCNET_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
