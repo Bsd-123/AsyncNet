@@ -42,6 +42,7 @@ add_library(asyncnet_core
     src/frame_parser.cpp
     src/latency_histogram.cpp
     src/message_inspector.cpp
+    src/application_handler.cpp
 )
 target_include_directories(asyncnet_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
