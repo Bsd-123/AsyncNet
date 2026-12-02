@@ -39,6 +39,7 @@ add_library(asyncnet_core
     src/idle_timeout_manager.cpp
     src/shutdown_signal.cpp
     src/echo_server.cpp
+    src/frame_parser.cpp
 )
 target_include_directories(asyncnet_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
