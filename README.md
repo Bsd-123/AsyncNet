@@ -8,7 +8,20 @@ Architecture and milestone roadmap: see
 (frozen baseline). Current milestone plan:
 [`M1-implementation-plan_1.md`](M1-implementation-plan_1.md).
 
-**Status:** M1 in progress — single-threaded async TCP echo server.
+**Status:** M1 complete — single-threaded async TCP echo server (non-blocking
+TCP on level-triggered epoll, vectored-I/O ring buffers, backpressure,
+min-heap idle timeout, graceful `SIGINT`/`SIGTERM` shutdown), verified by a
+54-test correctness suite that passes under `Debug`, `ASan+UBSan`, and
+`Release`.
+
+## Running
+
+```bash
+./build/release/asyncnet_server [port]   # default port 9000
+```
+
+Stop with `Ctrl+C` (or `SIGTERM`): the server stops accepting immediately,
+flushes in-flight writes for up to 5 seconds, then exits.
 
 ## Building
 
