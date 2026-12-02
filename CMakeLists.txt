@@ -40,6 +40,8 @@ add_library(asyncnet_core
     src/shutdown_signal.cpp
     src/echo_server.cpp
     src/frame_parser.cpp
+    src/latency_histogram.cpp
+    src/message_inspector.cpp
 )
 target_include_directories(asyncnet_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
