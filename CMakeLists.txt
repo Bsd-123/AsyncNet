@@ -38,7 +38,7 @@ add_library(asyncnet_core
     src/connection.cpp
     src/idle_timeout_manager.cpp
     src/shutdown_signal.cpp
-    src/echo_server.cpp
+    src/server.cpp
     src/frame_parser.cpp
     src/latency_histogram.cpp
     src/message_inspector.cpp

@@ -11,7 +11,7 @@ add_executable(asyncnet_tests
     connection_test.cpp
     idle_timeout_manager_test.cpp
     shutdown_signal_test.cpp
-    echo_server_test.cpp
+    server_test.cpp
     protocol_test.cpp
     frame_parser_test.cpp
     latency_histogram_test.cpp

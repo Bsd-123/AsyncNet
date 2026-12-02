@@ -19,7 +19,7 @@ namespace {
 
 // Signal handlers are plain C function pointers with no capture, so the
 // target fd has to live somewhere static. Only one ShutdownSignal is
-// expected to be alive at a time (one per process, owned by EchoServer) --
+// expected to be alive at a time (one per process, owned by Server) --
 // the constructor/destructor set and clear this on that assumption.
 std::atomic<int> g_shutdownEventFd{-1};
 
