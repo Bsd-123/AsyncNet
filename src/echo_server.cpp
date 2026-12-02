@@ -52,7 +52,7 @@ void EchoServer::runOnce() {
                                ": idle timeout, closing");
             const auto it = connections_.find(fd);
             if (it != connections_.end()) {
-                it->second->closeIdle();
+                it->second->closeAfterFlush();
             }
         });
     }
@@ -95,8 +95,16 @@ void EchoServer::forceCloseRemainingConnections() {
 }
 
 void EchoServer::onNewConnection(int fd) {
+    // Plain byte echo: write back exactly what was read.
+    auto echoInput = [](Connection& connection, RingBuffer& input) {
+        std::string bytes(input.size(), '\0');
+        input.peek(bytes.data(), bytes.size());
+        input.consume(bytes.size());
+        connection.send({bytes});
+    };
+
     connections_[fd] = std::make_unique<Connection>(
-        loop_, fd, [this](int closedFd) { onConnectionClosed(closedFd); },
+        loop_, fd, echoInput, [this](int closedFd) { onConnectionClosed(closedFd); },
         Connection::kDefaultBufferCapacity,
         [this](int activeFd) { onConnectionActivity(activeFd); });
 

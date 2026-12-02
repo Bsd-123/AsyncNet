@@ -2,10 +2,7 @@
 
 #include <unistd.h>
 
-#include <algorithm>
-#include <array>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -13,12 +10,13 @@
 
 namespace asyncnet {
 
-Connection::Connection(EventLoop& loop, int fd, ClosedHandler onClosed,
+Connection::Connection(EventLoop& loop, int fd, InputHandler onInput, ClosedHandler onClosed,
                         std::size_t bufferCapacity, ActivityHandler onActivity)
     : loop_(loop),
       fd_(fd),
       readBuffer_(bufferCapacity),
       writeBuffer_(bufferCapacity),
+      onInput_(std::move(onInput)),
       onClosed_(std::move(onClosed)),
       onActivity_(std::move(onActivity)),
       highWatermark_(bufferCapacity * 3 / 4),
@@ -73,19 +71,32 @@ void Connection::onReadable() {
             if (onActivity_) {
                 onActivity_(fd_);
             }
-            moveReadableBytesToWriteBuffer();
-            applyBackpressureWatermarks();
+            if (onInput_) {
+                onInput_(*this, readBuffer_);
+            }
 
-            if (writeBuffer_.full() && !readBuffer_.empty()) {
-                // Write buffer is completely full and there's still more
-                // data that couldn't be forwarded into it: the explicit
-                // overflow policy is close-on-full (architecture doc §4),
-                // not silently dropping bytes and corrupting the stream.
+            // The handler may have closed us: a send() overflow closes
+            // immediately, a protocol error requests closeAfterFlush().
+            if (state_ == State::Closed) {
+                return;
+            }
+            if (state_ == State::Closing) {
+                break; // stop reading; updateInterest() keeps only Writable
+            }
+            if (readBuffer_.full()) {
+                // Nothing in a completely full input buffer could be
+                // consumed, so no future read can make progress either --
+                // and under level-triggered epoll, leaving Readable
+                // registered here would busy-spin. Can't happen with the
+                // protocol's max-frame <= buffer-capacity invariant; this
+                // guards against a handler that violates it.
                 ASYNCNET_LOG_WARN("connection fd=" + std::to_string(fd_) +
-                                   ": write buffer overflow, closing");
+                                   ": input buffer full with nothing consumable, closing");
                 closeImmediately();
                 return;
             }
+
+            applyBackpressureWatermarks();
             if (backpressureActive_) {
                 break; // HIGH watermark reached: stop reading for this wakeup
             }
@@ -134,15 +145,30 @@ void Connection::onWritable() {
     updateInterest();
 }
 
-void Connection::moveReadableBytesToWriteBuffer() {
-    std::array<std::byte, 4096> chunk{};
-    while (!readBuffer_.empty() && writeBuffer_.freeSpace() > 0) {
-        const std::size_t want =
-            std::min({chunk.size(), readBuffer_.size(), writeBuffer_.freeSpace()});
-        const std::size_t got = readBuffer_.peek(chunk.data(), want);
-        writeBuffer_.append(chunk.data(), got); // fits: got <= freeSpace() by construction
-        readBuffer_.consume(got);
+bool Connection::send(std::initializer_list<std::string_view> parts) {
+    if (state_ == State::Closed) {
+        return false;
     }
+
+    std::size_t total = 0;
+    for (const std::string_view part : parts) {
+        total += part.size();
+    }
+    if (total > writeBuffer_.freeSpace()) {
+        // The explicit overflow policy is close-on-full (architecture doc
+        // §4): never a partial response that would corrupt the stream, and
+        // never unbounded buffering on behalf of a peer that isn't reading.
+        ASYNCNET_LOG_WARN("connection fd=" + std::to_string(fd_) +
+                           ": write buffer overflow, closing");
+        closeImmediately();
+        return false;
+    }
+
+    for (const std::string_view part : parts) {
+        writeBuffer_.append(part.data(), part.size()); // fits: checked above
+    }
+    updateInterest(); // ensure Writable is registered for the new bytes
+    return true;
 }
 
 void Connection::updateInterest() {
@@ -172,7 +198,7 @@ void Connection::applyBackpressureWatermarks() {
     }
 }
 
-void Connection::closeIdle() {
+void Connection::closeAfterFlush() {
     closeGracefully();
 }
 

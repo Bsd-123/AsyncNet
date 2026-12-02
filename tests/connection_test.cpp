@@ -10,9 +10,11 @@
 
 #include <gtest/gtest.h>
 
+#include "support/raw_echo.hpp"
 #include "support/socket_pair.hpp"
 
 using asyncnet::test::SocketPair;
+using asyncnet::test::rawEcho;
 
 namespace {
 
@@ -44,7 +46,7 @@ TEST(Connection, EchoesDataBackToClient) {
     setNonBlocking(connFd);
 
     bool closed = false;
-    asyncnet::Connection conn(loop, connFd, [&](int) { closed = true; });
+    asyncnet::Connection conn(loop, connFd, rawEcho, [&](int) { closed = true; });
 
     const std::string msg = "hello asyncnet";
     ASSERT_EQ(write(sp.writeEnd, msg.data(), msg.size()),
@@ -67,7 +69,7 @@ TEST(Connection, SurvivesMultiplePartialReadsAndEchoesEachCorrectly) {
     sp.readEnd = -1;
     setNonBlocking(connFd);
 
-    asyncnet::Connection conn(loop, connFd, [](int) {});
+    asyncnet::Connection conn(loop, connFd, rawEcho, [](int) {});
 
     const std::string part1 = "Hello, ";
     ASSERT_EQ(write(sp.writeEnd, part1.data(), part1.size()),
@@ -93,7 +95,7 @@ TEST(Connection, PeerDisconnectIsCleanedUpWithoutCrashOrFdLeak) {
 
     bool closedCalled = false;
     int closedFd = -1;
-    asyncnet::Connection conn(loop, connFd, [&](int fd) {
+    asyncnet::Connection conn(loop, connFd, rawEcho, [&](int fd) {
         closedCalled = true;
         closedFd = fd;
     });
@@ -124,7 +126,7 @@ TEST(Connection, FlushesPendingWritesBeforeClosingAfterPeerEof) {
     setNonBlocking(connFd);
 
     bool closedCalled = false;
-    asyncnet::Connection conn(loop, connFd, [&](int) { closedCalled = true; });
+    asyncnet::Connection conn(loop, connFd, rawEcho, [&](int) { closedCalled = true; });
 
     const std::string msg = "final message";
     ASSERT_EQ(write(sp.writeEnd, msg.data(), msg.size()),
@@ -153,7 +155,7 @@ TEST(Connection, HandlesSimultaneousReadableAndWritableInOneDispatch) {
     sp.readEnd = -1;
     setNonBlocking(connFd);
 
-    asyncnet::Connection conn(loop, connFd, [](int) {});
+    asyncnet::Connection conn(loop, connFd, rawEcho, [](int) {});
 
     ASSERT_EQ(write(sp.writeEnd, "AAA", 3), 3);
     // Leaves "AAA"'s echo sitting unflushed in the write buffer: Writable
@@ -178,7 +180,7 @@ TEST(Connection, HighWatermarkDeregistersReadingUntilDrainedBelowLow) {
     setNonBlocking(connFd);
 
     // capacity=32 -> HIGH=24, LOW=8.
-    asyncnet::Connection conn(loop, connFd, [](int) {}, 32);
+    asyncnet::Connection conn(loop, connFd, rawEcho, [](int) {}, 32);
 
     // A single read that alone crosses HIGH must stop further reading --
     // this is a pure occupancy decision, made regardless of how the peer
@@ -224,8 +226,8 @@ TEST(Connection, WriteBufferOverflowClosesWithoutAffectingOtherConnections) {
 
     bool aClosed = false;
     // capacity=8 -> HIGH=6, LOW=2.
-    asyncnet::Connection connA(loop, fdA, [&](int) { aClosed = true; }, 8);
-    asyncnet::Connection connB(loop, fdB, [](int) {}, 8);
+    asyncnet::Connection connA(loop, fdA, rawEcho, [&](int) { aClosed = true; }, 8);
+    asyncnet::Connection connB(loop, fdB, rawEcho, [](int) {}, 8);
 
     // First 3 bytes stay under HIGH(6), so Readable interest is still on
     // going into the next read.
@@ -259,7 +261,7 @@ TEST(Connection, ActivityCallbackFiresOnReadButNotOnWriteOnly) {
 
     std::vector<int> activityFds;
     asyncnet::Connection conn(
-        loop, connFd, [](int) {}, asyncnet::Connection::kDefaultBufferCapacity,
+        loop, connFd, rawEcho, [](int) {}, asyncnet::Connection::kDefaultBufferCapacity,
         [&](int fd) { activityFds.push_back(fd); });
 
     ASSERT_EQ(write(sp.writeEnd, "x", 1), 1);
@@ -271,4 +273,97 @@ TEST(Connection, ActivityCallbackFiresOnReadButNotOnWriteOnly) {
     EXPECT_EQ(activityFds.size(), 1u); // unchanged: writes aren't activity
 
     EXPECT_EQ(readExactly(sp.writeEnd, 1), "x");
+}
+
+TEST(Connection, UnconsumedInputStaysBufferedForTheNextRead) {
+    asyncnet::EventLoop loop;
+    SocketPair sp;
+    const int connFd = sp.readEnd;
+    sp.readEnd = -1;
+    setNonBlocking(connFd);
+
+    // A handler that only understands whole 4-byte units, like a parser
+    // facing a partial frame: whatever it leaves behind must still be there,
+    // in order, when the rest arrives.
+    std::vector<std::string> units;
+    auto fourByteUnits = [&](asyncnet::Connection&, asyncnet::RingBuffer& input) {
+        while (input.size() >= 4) {
+            std::string unit(4, '\0');
+            input.peek(unit.data(), 4);
+            input.consume(4);
+            units.push_back(unit);
+        }
+    };
+    asyncnet::Connection conn(loop, connFd, fourByteUnits, [](int) {});
+
+    ASSERT_EQ(write(sp.writeEnd, "abcdef", 6), 6);
+    loop.runOnce(200);
+    ASSERT_EQ(units.size(), 1u);
+    EXPECT_EQ(units[0], "abcd");
+
+    ASSERT_EQ(write(sp.writeEnd, "gh", 2), 2);
+    loop.runOnce(200);
+    ASSERT_EQ(units.size(), 2u);
+    EXPECT_EQ(units[1], "efgh"); // "ef" survived between reads
+}
+
+TEST(Connection, CloseAfterFlushFromHandlerDeliversQueuedResponseThenCloses) {
+    asyncnet::EventLoop loop;
+    SocketPair sp;
+    const int connFd = sp.readEnd;
+    sp.readEnd = -1;
+    setNonBlocking(connFd);
+
+    bool closed = false;
+    // Protocol-error shape: explain, then hang up -- the explanation must
+    // not be lost to the close.
+    auto rejectAll = [](asyncnet::Connection& c, asyncnet::RingBuffer& input) {
+        input.consume(input.size());
+        c.send({"go", "odbye"});
+        c.closeAfterFlush();
+    };
+    asyncnet::Connection conn(loop, connFd, rejectAll, [&](int) { closed = true; });
+
+    ASSERT_EQ(write(sp.writeEnd, "junk", 4), 4);
+    loop.runOnce(200); // read -> handler enqueues + requests close
+    EXPECT_FALSE(closed); // response not flushed yet, so not closed yet
+
+    // Further input is ignored: reading stopped when the close was requested.
+    ASSERT_EQ(write(sp.writeEnd, "more", 4), 4);
+    loop.runOnce(200); // flush -> finalize close
+
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(readExactly(sp.writeEnd, 7), "goodbye");
+
+    // Closed with nothing after the response. Because "more" was still
+    // unread on the server side at close(), the kernel reports a reset
+    // rather than a clean EOF -- either way the connection is gone.
+    char extra;
+    errno = 0;
+    const ssize_t n = read(sp.writeEnd, &extra, 1);
+    EXPECT_TRUE(n == 0 || (n == -1 && errno == ECONNRESET)) << "n=" << n << " errno=" << errno;
+}
+
+TEST(Connection, SendThatDoesNotFitClosesWithoutWritingAPartialResponse) {
+    asyncnet::EventLoop loop;
+    SocketPair sp;
+    const int connFd = sp.readEnd;
+    sp.readEnd = -1;
+    setNonBlocking(connFd);
+
+    bool closed = false;
+    bool sendResult = true;
+    auto oversizedReply = [&](asyncnet::Connection& c, asyncnet::RingBuffer& input) {
+        input.consume(input.size());
+        sendResult = c.send({"12345", "6789"}); // 9 bytes > 8-byte capacity
+    };
+    asyncnet::Connection conn(loop, connFd, oversizedReply, [&](int) { closed = true; }, 8);
+
+    ASSERT_EQ(write(sp.writeEnd, "?", 1), 1);
+    loop.runOnce(200); // overflow -> immediate close (deferred close runs in the same call)
+
+    EXPECT_FALSE(sendResult);
+    EXPECT_TRUE(closed);
+    char byte;
+    EXPECT_EQ(read(sp.writeEnd, &byte, 1), 0); // EOF with zero bytes: no partial response
 }
